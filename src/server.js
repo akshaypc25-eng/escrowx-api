@@ -87,6 +87,19 @@ query(`
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'credited', 'rejected')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
   );
+
+  CREATE TABLE IF NOT EXISTS withdrawals (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES users(id),
+    asset_key TEXT NOT NULL,
+    coin TEXT NOT NULL,
+    network TEXT NOT NULL,
+    to_address TEXT NOT NULL,
+    amount NUMERIC(38, 8) NOT NULL CHECK (amount > 0),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'paid', 'rejected')),
+    tx_hash TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
 `).catch((e) => console.error('Schema migration warning:', e.message));
 
 app.get('/health', (_req, res) => res.json({ ok: true }));
@@ -164,11 +177,54 @@ api.get('/wallet', wrap(async (req, res) => {
     `SELECT * FROM deposits WHERE user_id = $1 ORDER BY created_at DESC LIMIT 25`,
     [req.user.id]
   );
+  const wdRows = await query(
+    `SELECT * FROM withdrawals WHERE user_id = $1 ORDER BY created_at DESC LIMIT 25`,
+    [req.user.id]
+  );
   res.json({
     wallet: rows[0],
     supported_deposits: Object.values(DEPOSIT_WALLETS),
     deposits: depRows.rows,
+    withdrawals: wdRows.rows,
   });
+}));
+
+api.post('/wallet/withdraw', wrap(async (req, res) => {
+  const { asset_key, amount, to_address } = req.body || {};
+  const asset = DEPOSIT_WALLETS[asset_key];
+  if (!asset) return res.status(400).json({ error: 'unsupported_coin_or_network' });
+  if (!isPosNum(amount)) return res.status(400).json({ error: 'invalid_amount' });
+  if (!isText(to_address, 140)) return res.status(400).json({ error: 'destination_address_required' });
+
+  const amt = Number(amount);
+  const col = asset.coin === 'USDT' ? 'usdt_balance' : asset.coin === 'SOL' ? 'sol_balance' : 'btc_balance';
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: wRows } = await client.query(`SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`, [req.user.id]);
+    const bal = Number(wRows[0]?.[col] || 0);
+    if (bal < amt) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: `insufficient_${asset.coin.toLowerCase()}_balance` });
+    }
+    await client.query(
+      `UPDATE wallets SET ${col} = ${col} - $1, updated_at = now() WHERE user_id = $2`,
+      [amt, req.user.id]
+    );
+    const { rows } = await client.query(
+      `INSERT INTO withdrawals (user_id, asset_key, coin, network, to_address, amount)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+      [req.user.id, asset.id, asset.coin, asset.network, to_address.trim(), amt]
+    );
+    await client.query('COMMIT');
+    res.status(201).json({ withdrawal: rows[0] });
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
 }));
 
 api.post('/wallet/deposit', wrap(async (req, res) => {
@@ -508,13 +564,51 @@ api.get('/admin/disputes', requireAdmin, wrap(async (_req, res) => {
     `SELECT token, COALESCE(SUM(fee_amount), 0) AS total_fees, COUNT(*) AS completed_trades
        FROM trades WHERE status = 'released' GROUP BY token`
   );
+  const wdRows = await query(
+    `SELECT w.*, u.username FROM withdrawals w JOIN users u ON u.id = w.user_id
+      WHERE w.status = 'pending' ORDER BY w.created_at ASC LIMIT 100`
+  );
   const currentFee = await getPlatformFeePercent();
   res.json({
     disputes: rows,
     pending_deposits: depRows.rows,
+    pending_withdrawals: wdRows.rows,
     fee_percent: currentFee,
     fee_revenue: feeStats.rows,
   });
+}));
+
+api.post('/admin/withdrawals/:id/approve', requireAdmin, wrap(async (req, res) => {
+  const txHash = isText(req.body?.tx_hash, 140) ? req.body.tx_hash.trim() : null;
+  const { rows } = await query(
+    `UPDATE withdrawals SET status = 'paid', tx_hash = $1 WHERE id = $2 AND status = 'pending' RETURNING *`,
+    [txHash, req.params.id]
+  );
+  if (!rows[0]) return res.status(409).json({ error: 'withdrawal_unavailable' });
+  res.json({ ok: true, withdrawal: rows[0] });
+}));
+
+api.post('/admin/withdrawals/:id/reject', requireAdmin, wrap(async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(`SELECT * FROM withdrawals WHERE id = $1 FOR UPDATE`, [req.params.id]);
+    const wd = rows[0];
+    if (!wd || wd.status !== 'pending') { await client.query('ROLLBACK'); return res.status(409).json({ error: 'withdrawal_unavailable' }); }
+    const col = wd.coin === 'USDT' ? 'usdt_balance' : wd.coin === 'SOL' ? 'sol_balance' : 'btc_balance';
+    await client.query(`UPDATE withdrawals SET status = 'rejected' WHERE id = $1`, [wd.id]);
+    await client.query(
+      `UPDATE wallets SET ${col} = ${col} + $1, updated_at = now() WHERE user_id = $2`,
+      [wd.amount, wd.user_id]
+    );
+    await client.query('COMMIT');
+    res.json({ ok: true });
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
 }));
 
 api.post('/admin/deposits/:id/approve', requireAdmin, wrap(async (req, res) => {
