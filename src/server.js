@@ -48,10 +48,12 @@ app.use(cors({ origin: WEBAPP_URL || false }));
 app.use(express.json({ limit: '2mb' }));
 app.use(rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: true, legacyHeaders: false }));
 
-// Auto-migrate database tables for QR codes, user balances, and deposits
+// Auto-migrate database tables for QR codes, dual-party payment flags, wallets, and deposits
 query(`
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS payment_qr TEXT;
   ALTER TABLE trades ADD COLUMN IF NOT EXISTS payment_qr TEXT;
+  ALTER TABLE trades ADD COLUMN IF NOT EXISTS buyer_payment_done BOOLEAN NOT NULL DEFAULT FALSE;
+  ALTER TABLE trades ADD COLUMN IF NOT EXISTS seller_payment_done BOOLEAN NOT NULL DEFAULT FALSE;
 
   CREATE TABLE IF NOT EXISTS wallets (
     user_id BIGINT PRIMARY KEY REFERENCES users(id),
@@ -94,7 +96,6 @@ async function auth(req, res, next) {
   const user = rows[0];
   if (user.is_banned) return res.status(403).json({ error: 'banned' });
 
-  // Ensure every account automatically gets a wallet record
   await query(`INSERT INTO wallets (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING`, [user.id]);
 
   req.user = user;
@@ -105,7 +106,6 @@ async function auth(req, res, next) {
 const wrap = (fn) => (req, res, next) => fn(req, res, next).catch(next);
 const requireAdmin = (req, res, next) => (req.isAdmin ? next() : res.status(403).json({ error: 'admin_only' }));
 
-// Strictly restrict offers & trades to USDT, SOL, and BTC only
 const ALLOWED_TOKENS = ['USDT', 'SOL', 'BTC'];
 const CHAINS = ['evm', 'tron', 'solana', 'bitcoin'];
 const PAYMENT_TYPES = ['fiat', 'giftcard', 'crypto'];
@@ -184,7 +184,6 @@ api.post('/offers', wrap(async (req, res) => {
   res.status(201).json({ offer: rows[0] });
 }));
 
-// Buyer accepts an offer -> trade is created
 api.post('/offers/:id/accept', wrap(async (req, res) => {
   const client = await pool.connect();
   try {
@@ -221,7 +220,8 @@ async function loadTrade(req, res) {
 
 api.get('/trades', wrap(async (req, res) => {
   const { rows } = await query(
-    `SELECT id, offer_id, seller_id, buyer_id, chain, token, amount, status, created_at, (payment_qr IS NOT NULL) AS has_qr
+    `SELECT id, offer_id, seller_id, buyer_id, chain, token, amount, status,
+            buyer_payment_done, seller_payment_done, created_at, (payment_qr IS NOT NULL) AS has_qr
        FROM trades WHERE seller_id = $1 OR buyer_id = $1 ORDER BY created_at DESC LIMIT 50`,
     [req.user.id]
   );
@@ -268,19 +268,91 @@ api.post('/trades/:id/fund', wrap(async (req, res) => {
   res.json({ trade: rows[0] });
 }));
 
+// "Payment Done" for BOTH parties (Buyer marks fiat sent; Seller marks payment received/done).
+// Once BOTH parties tap "Payment Done", the trade automatically completes ('released').
+api.post('/trades/:id/payment-done', wrap(async (req, res) => {
+  const trade = await loadTrade(req, res);
+  if (!trade) return;
+  if (['released', 'cancelled', 'refunded'].includes(trade.status)) {
+    return res.status(409).json({ error: 'trade_already_closed' });
+  }
+
+  const isSeller = trade.seller_id === req.user.id;
+  const isBuyer = trade.buyer_id === req.user.id;
+  if (!isSeller && !isBuyer) return res.status(403).json({ error: 'not_party' });
+
+  const buyerDone = isBuyer ? true : Boolean(trade.buyer_payment_done);
+  const sellerDone = isSeller ? true : Boolean(trade.seller_payment_done);
+  const bothDone = buyerDone && sellerDone;
+
+  const nextStatus = bothDone ? 'released' : (isBuyer && trade.status === 'funded' ? 'paid' : trade.status);
+
+  const { rows } = await query(
+    `UPDATE trades
+        SET buyer_payment_done = $1,
+            seller_payment_done = $2,
+            status = $3
+      WHERE id = $4
+      RETURNING *`,
+    [buyerDone, sellerDone, nextStatus, trade.id]
+  );
+
+  if (bothDone) {
+    await query(`UPDATE offers SET status = 'closed' WHERE id = $1`, [trade.offer_id]);
+    await query(
+      `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1, $2, $3)`,
+      [trade.id, req.user.id, `🎉 ${isSeller ? 'Seller' : 'Buyer'} tapped "Payment Done". Both parties confirmed — Trade Completed & Funds Released!`]
+    );
+  } else {
+    await query(
+      `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1, $2, $3)`,
+      [trade.id, req.user.id, `✅ ${isSeller ? 'Seller' : 'Buyer'} tapped "Payment Done". Waiting for counterparty confirmation.`]
+    );
+  }
+
+  res.json({ trade: rows[0] });
+}));
+
+// "Payment Not Received" for BOTH parties -> immediately flags dispute & alerts arbiter
+api.post('/trades/:id/payment-not-received', wrap(async (req, res) => {
+  const trade = await loadTrade(req, res);
+  if (!trade) return;
+  if (['released', 'cancelled', 'refunded'].includes(trade.status)) {
+    return res.status(409).json({ error: 'trade_already_closed' });
+  }
+
+  const isSeller = trade.seller_id === req.user.id;
+  const isBuyer = trade.buyer_id === req.user.id;
+  if (!isSeller && !isBuyer) return res.status(403).json({ error: 'not_party' });
+
+  const customNote = isText(req.body?.reason, 800) ? ` — ${req.body.reason.trim()}` : '';
+  const reason = `Payment Not Received reported by ${isSeller ? 'Seller' : 'Buyer'}${customNote}`;
+
+  const { rows } = await query(
+    `UPDATE trades SET status = 'disputed' WHERE id = $1 RETURNING *`,
+    [trade.id]
+  );
+  await query(
+    `INSERT INTO disputes (trade_id, opened_by, reason) VALUES ($1, $2, $3)`,
+    [trade.id, req.user.id, reason]
+  );
+  await query(
+    `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1, $2, $3)`,
+    [trade.id, req.user.id, `🚨 ${isSeller ? 'Seller' : 'Buyer'} tapped "Payment Not Received". Trade frozen & sent to Admin Arbiter.`]
+  );
+
+  res.json({ trade: rows[0] });
+}));
+
+// Keep legacy /pay and /release aliases compatible
 api.post('/trades/:id/pay', wrap(async (req, res) => {
   const trade = await loadTrade(req, res);
   if (!trade) return;
   if (trade.buyer_id !== req.user.id) return res.status(403).json({ error: 'buyer_only' });
-  if (trade.status !== 'funded') return res.status(409).json({ error: 'bad_status' });
-
+  const bothDone = Boolean(trade.seller_payment_done);
   const { rows } = await query(
-    `UPDATE trades SET status = 'paid' WHERE id = $1 RETURNING *`,
-    [trade.id]
-  );
-  await query(
-    `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1, $2, $3)`,
-    [trade.id, req.user.id, '💸 Buyer marked: Payment Done.']
+    `UPDATE trades SET buyer_payment_done = TRUE, status = $1 WHERE id = $2 RETURNING *`,
+    [bothDone ? 'released' : 'paid', trade.id]
   );
   res.json({ trade: rows[0] });
 }));
@@ -289,17 +361,11 @@ api.post('/trades/:id/release', wrap(async (req, res) => {
   const trade = await loadTrade(req, res);
   if (!trade) return;
   if (trade.seller_id !== req.user.id) return res.status(403).json({ error: 'seller_only' });
-  if (trade.status !== 'paid') return res.status(409).json({ error: 'bad_status' });
-
   const { rows } = await query(
-    `UPDATE trades SET status = 'released' WHERE id = $1 RETURNING *`,
+    `UPDATE trades SET seller_payment_done = TRUE, status = 'released' WHERE id = $1 RETURNING *`,
     [trade.id]
   );
   await query(`UPDATE offers SET status = 'closed' WHERE id = $1`, [trade.offer_id]);
-  await query(
-    `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1, $2, $3)`,
-    [trade.id, req.user.id, '🎉 Seller confirmed Payment Received & released funds!']
-  );
   res.json({ trade: rows[0] });
 }));
 
@@ -329,7 +395,7 @@ api.post('/trades/:id/dispute', wrap(async (req, res) => {
   if (!trade) return;
   if (trade.seller_id !== req.user.id && trade.buyer_id !== req.user.id) return res.status(403).json({ error: 'not_party' });
   if (!isText(req.body?.reason, 1000)) return res.status(400).json({ error: 'reason_required' });
-  if (!['funded', 'paid'].includes(trade.status)) return res.status(409).json({ error: 'bad_status' });
+  if (!['pending_funding', 'funded', 'paid'].includes(trade.status)) return res.status(409).json({ error: 'bad_status' });
 
   const { rows } = await query(
     `INSERT INTO disputes (trade_id, opened_by, reason) VALUES ($1,$2,$3) RETURNING *`,
