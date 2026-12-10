@@ -51,7 +51,9 @@ app.use(rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: true, legacyH
 // Auto-migrate database tables for QR codes, dual-party payment flags, wallets, and deposits
 query(`
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS payment_qr TEXT;
+  ALTER TABLE offers ADD COLUMN IF NOT EXISTS upi_id TEXT;
   ALTER TABLE trades ADD COLUMN IF NOT EXISTS payment_qr TEXT;
+  ALTER TABLE trades ADD COLUMN IF NOT EXISTS upi_id TEXT;
   ALTER TABLE trades ADD COLUMN IF NOT EXISTS buyer_payment_done BOOLEAN NOT NULL DEFAULT FALSE;
   ALTER TABLE trades ADD COLUMN IF NOT EXISTS seller_payment_done BOOLEAN NOT NULL DEFAULT FALSE;
 
@@ -113,6 +115,19 @@ const isPosNum = (v) => typeof v === 'number' ? Number.isFinite(v) && v > 0 : ty
 const isText = (v, max) => typeof v === 'string' && v.trim().length > 0 && v.length <= max;
 const isValidQr = (v) => v == null || (typeof v === 'string' && v.startsWith('data:image/') && v.length <= 1_500_000);
 
+// Public downloadable QR image endpoint (allows Telegram WebApp.downloadFile & browser save)
+app.get('/api/trades/:id/qr.jpg', wrap(async (req, res) => {
+  const { rows } = await query(`SELECT payment_qr FROM trades WHERE id = $1`, [req.params.id]);
+  const qr = rows[0]?.payment_qr;
+  if (!qr || !qr.startsWith('data:image/')) return res.status(404).send('QR not found');
+  const match = qr.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
+  if (!match) return res.status(400).send('Invalid QR data');
+  const buf = Buffer.from(match[2], 'base64');
+  res.setHeader('Content-Type', match[1]);
+  res.setHeader('Content-Disposition', `attachment; filename="escrowx-trade-${req.params.id}-qr.jpg"`);
+  res.send(buf);
+}));
+
 const api = express.Router();
 api.use(wrap(auth));
 
@@ -152,7 +167,7 @@ api.get('/offers', wrap(async (req, res) => {
   const { chain, payment_type } = req.query;
   const { rows } = await query(
     `SELECT o.id, o.seller_id, o.chain, o.token, o.amount, o.payment_type, o.payment_method, o.price,
-            o.price_currency, o.terms, (o.payment_qr IS NOT NULL) AS has_qr, o.created_at, u.username AS seller_username
+            o.price_currency, o.terms, o.upi_id, (o.payment_qr IS NOT NULL) AS has_qr, o.created_at, u.username AS seller_username
        FROM offers o JOIN users u ON u.id = o.seller_id
       WHERE o.status = 'open'
         AND ($1::text IS NULL OR o.chain = $1)
@@ -175,11 +190,12 @@ api.post('/offers', wrap(async (req, res) => {
       || !isValidQr(b.payment_qr)) {
     return res.status(400).json({ error: 'invalid_offer' });
   }
+  const upiId = isText(b.upi_id, 120) ? b.upi_id.trim() : null;
   const { rows } = await query(
-    `INSERT INTO offers (seller_id, chain, token, amount, payment_type, payment_method, price, price_currency, terms, payment_qr)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+    `INSERT INTO offers (seller_id, chain, token, amount, payment_type, payment_method, price, price_currency, terms, payment_qr, upi_id)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
     [req.user.id, b.chain, token, b.amount, b.payment_type, b.payment_method.trim(),
-     b.price, b.price_currency.toUpperCase(), b.terms?.trim() ?? null, b.payment_qr ?? null]
+     b.price, b.price_currency.toUpperCase(), b.terms?.trim() ?? null, b.payment_qr ?? null, upiId]
   );
   res.status(201).json({ offer: rows[0] });
 }));
@@ -195,9 +211,9 @@ api.post('/offers/:id/accept', wrap(async (req, res) => {
 
     await client.query(`UPDATE offers SET status = 'in_trade' WHERE id = $1`, [offer.id]);
     const t = await client.query(
-      `INSERT INTO trades (offer_id, seller_id, buyer_id, chain, token, amount, payment_qr)
-       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-      [offer.id, offer.seller_id, req.user.id, offer.chain, offer.token, offer.amount, offer.payment_qr ?? null]
+      `INSERT INTO trades (offer_id, seller_id, buyer_id, chain, token, amount, payment_qr, upi_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+      [offer.id, offer.seller_id, req.user.id, offer.chain, offer.token, offer.amount, offer.payment_qr ?? null, offer.upi_id ?? null]
     );
     await client.query('COMMIT');
     res.status(201).json({ trade: t.rows[0] });
@@ -231,6 +247,24 @@ api.get('/trades', wrap(async (req, res) => {
 api.get('/trades/:id', wrap(async (req, res) => {
   const trade = await loadTrade(req, res);
   if (trade) res.json({ trade });
+}));
+
+api.post('/trades/:id/upi', wrap(async (req, res) => {
+  const trade = await loadTrade(req, res);
+  if (!trade) return;
+  if (trade.seller_id !== req.user.id) return res.status(403).json({ error: 'seller_only' });
+  const upi = req.body?.upi_id;
+  if (!isText(upi, 120)) return res.status(400).json({ error: 'invalid_upi_id' });
+
+  const { rows } = await query(
+    `UPDATE trades SET upi_id = $1 WHERE id = $2 RETURNING *`,
+    [upi.trim(), trade.id]
+  );
+  await query(
+    `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1, $2, $3)`,
+    [trade.id, req.user.id, `💳 Seller updated UPI ID for receiving INR: ${upi.trim()}`]
+  );
+  res.json({ trade: rows[0] });
 }));
 
 api.post('/trades/:id/qr', wrap(async (req, res) => {
