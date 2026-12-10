@@ -48,8 +48,8 @@ app.use(cors({ origin: WEBAPP_URL || false }));
 app.use(express.json({ limit: '2mb' }));
 app.use(rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: true, legacyHeaders: false }));
 
-// Auto-migrate database tables for QR codes, dual-party payment flags, wallets, and deposits
-query(`
+async function runMigrations() {
+  await query(`
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS payment_qr TEXT;
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS upi_id TEXT;
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS giftcard_brand TEXT;
@@ -105,7 +105,7 @@ query(`
     tx_hash TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
   );
-`).catch((e) => console.error('Schema migration warning:', e.message));
+}
 
 app.get('/health', (_req, res) => res.json({ ok: true }));
 
@@ -284,13 +284,27 @@ api.post('/offers', wrap(async (req, res) => {
   const upiId = isText(b.upi_id, 120) ? b.upi_id.trim() : null;
   const gcBrand = b.payment_type === 'giftcard' && isText(b.giftcard_brand, 60) ? b.giftcard_brand.trim() : null;
   const gcCountry = b.payment_type === 'giftcard' && isText(b.giftcard_country, 30) ? b.giftcard_country.trim().toUpperCase() : null;
-  const { rows } = await query(
-    `INSERT INTO offers (seller_id, chain, token, amount, payment_type, payment_method, price, price_currency, terms, payment_qr, upi_id, giftcard_brand, giftcard_country)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
-    [req.user.id, b.chain, token, b.amount, b.payment_type, b.payment_method.trim(),
-     b.price, b.price_currency.toUpperCase(), b.terms?.trim() ?? null, b.payment_qr ?? null, upiId, gcBrand, gcCountry]
-  );
-  res.status(201).json({ offer: rows[0] });
+  try {
+    const { rows } = await query(
+      `INSERT INTO offers (seller_id, chain, token, amount, payment_type, payment_method, price, price_currency, terms, payment_qr, upi_id, giftcard_brand, giftcard_country)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+      [req.user.id, b.chain, token, b.amount, b.payment_type, b.payment_method.trim(),
+       b.price, b.price_currency.toUpperCase(), b.terms?.trim() ?? null, b.payment_qr ?? null, upiId, gcBrand, gcCountry]
+    );
+    return res.status(201).json({ offer: rows[0] });
+  } catch (dbErr) {
+    if (dbErr.code === '42703') {
+      await runMigrations();
+      const { rows } = await query(
+        `INSERT INTO offers (seller_id, chain, token, amount, payment_type, payment_method, price, price_currency, terms, payment_qr, upi_id, giftcard_brand, giftcard_country)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+        [req.user.id, b.chain, token, b.amount, b.payment_type, b.payment_method.trim(),
+         b.price, b.price_currency.toUpperCase(), b.terms?.trim() ?? null, b.payment_qr ?? null, upiId, gcBrand, gcCountry]
+      );
+      return res.status(201).json({ offer: rows[0] });
+    }
+    throw dbErr;
+  }
 }));
 
 api.post('/offers/:id/accept', wrap(async (req, res) => {
@@ -697,8 +711,15 @@ api.post('/admin/disputes/:id/ban/:userId', requireAdmin, wrap(async (req, res) 
 app.use('/api', api);
 
 app.use((err, _req, res, _next) => {
-  console.error(err);
-  res.status(500).json({ error: 'server_error' });
+  console.error('API Error:', err);
+  res.status(500).json({ error: err.message || 'server_error' });
 });
 
-app.listen(PORT, () => console.log(`EscrowX API listening on :${PORT}`));
+runMigrations()
+  .then(() => {
+    app.listen(PORT, () => console.log(`EscrowX API listening on :${PORT}`));
+  })
+  .catch((e) => {
+    console.error('Migration error on startup:', e);
+    app.listen(PORT, () => console.log(`EscrowX API listening on :${PORT}`));
+  });
