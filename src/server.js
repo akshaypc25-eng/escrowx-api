@@ -105,6 +105,7 @@ async function runMigrations() {
     tx_hash TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
   );
+  `);
 }
 
 app.get('/health', (_req, res) => res.json({ ok: true }));
