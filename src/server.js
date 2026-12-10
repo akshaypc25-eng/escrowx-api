@@ -56,6 +56,16 @@ query(`
   ALTER TABLE trades ADD COLUMN IF NOT EXISTS upi_id TEXT;
   ALTER TABLE trades ADD COLUMN IF NOT EXISTS buyer_payment_done BOOLEAN NOT NULL DEFAULT FALSE;
   ALTER TABLE trades ADD COLUMN IF NOT EXISTS seller_payment_done BOOLEAN NOT NULL DEFAULT FALSE;
+  ALTER TABLE trades ADD COLUMN IF NOT EXISTS fee_percent NUMERIC(6, 3) NOT NULL DEFAULT 0.5;
+  ALTER TABLE trades ADD COLUMN IF NOT EXISTS fee_amount NUMERIC(38, 8) NOT NULL DEFAULT 0;
+  ALTER TABLE trades ADD COLUMN IF NOT EXISTS net_amount NUMERIC(38, 8);
+
+  CREATE TABLE IF NOT EXISTS platform_settings (
+    id INT PRIMARY KEY DEFAULT 1,
+    fee_percent NUMERIC(6, 3) NOT NULL DEFAULT 0.5 CHECK (fee_percent >= 0 AND fee_percent <= 20),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
+  INSERT INTO platform_settings (id, fee_percent) VALUES (1, 0.5) ON CONFLICT (id) DO NOTHING;
 
   CREATE TABLE IF NOT EXISTS wallets (
     user_id BIGINT PRIMARY KEY REFERENCES users(id),
@@ -80,6 +90,12 @@ query(`
 `).catch((e) => console.error('Schema migration warning:', e.message));
 
 app.get('/health', (_req, res) => res.json({ ok: true }));
+
+async function getPlatformFeePercent(dbClient = null) {
+  const runner = dbClient ? (q, p) => dbClient.query(q, p) : query;
+  const { rows } = await runner(`SELECT fee_percent FROM platform_settings WHERE id = 1`);
+  return Number(rows[0]?.fee_percent ?? 0.5);
+}
 
 // ---------- auth ----------
 async function auth(req, res, next) {
@@ -131,7 +147,15 @@ app.get('/api/trades/:id/qr.jpg', wrap(async (req, res) => {
 const api = express.Router();
 api.use(wrap(auth));
 
-api.get('/me', (req, res) => res.json({ user: req.user, isAdmin: req.isAdmin }));
+api.get('/me', wrap(async (req, res) => {
+  const feePercent = await getPlatformFeePercent();
+  res.json({ user: req.user, isAdmin: req.isAdmin, feePercent });
+}));
+
+api.get('/settings/fee', wrap(async (_req, res) => {
+  const feePercent = await getPlatformFeePercent();
+  res.json({ fee_percent: feePercent });
+}));
 
 // ---------- user wallet & deposits ----------
 api.get('/wallet', wrap(async (req, res) => {
@@ -209,11 +233,16 @@ api.post('/offers/:id/accept', wrap(async (req, res) => {
     if (!offer || offer.status !== 'open') { await client.query('ROLLBACK'); return res.status(409).json({ error: 'offer_unavailable' }); }
     if (offer.seller_id === req.user.id) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'own_offer' }); }
 
+    const feePercent = await getPlatformFeePercent(client);
+    const grossAmt = Number(offer.amount);
+    const feeAmount = Number(((grossAmt * feePercent) / 100).toFixed(8));
+    const netAmount = Number((grossAmt - feeAmount).toFixed(8));
+
     await client.query(`UPDATE offers SET status = 'in_trade' WHERE id = $1`, [offer.id]);
     const t = await client.query(
-      `INSERT INTO trades (offer_id, seller_id, buyer_id, chain, token, amount, payment_qr, upi_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
-      [offer.id, offer.seller_id, req.user.id, offer.chain, offer.token, offer.amount, offer.payment_qr ?? null, offer.upi_id ?? null]
+      `INSERT INTO trades (offer_id, seller_id, buyer_id, chain, token, amount, fee_percent, fee_amount, net_amount, payment_qr, upi_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+      [offer.id, offer.seller_id, req.user.id, offer.chain, offer.token, offer.amount, feePercent, feeAmount, netAmount, offer.payment_qr ?? null, offer.upi_id ?? null]
     );
     await client.query('COMMIT');
     res.status(201).json({ trade: t.rows[0] });
@@ -236,7 +265,7 @@ async function loadTrade(req, res) {
 
 api.get('/trades', wrap(async (req, res) => {
   const { rows } = await query(
-    `SELECT id, offer_id, seller_id, buyer_id, chain, token, amount, status,
+    `SELECT id, offer_id, seller_id, buyer_id, chain, token, amount, fee_percent, fee_amount, net_amount, status,
             buyer_payment_done, seller_payment_done, created_at, (payment_qr IS NOT NULL) AS has_qr
        FROM trades WHERE seller_id = $1 OR buyer_id = $1 ORDER BY created_at DESC LIMIT 50`,
     [req.user.id]
@@ -333,9 +362,19 @@ api.post('/trades/:id/payment-done', wrap(async (req, res) => {
 
   if (bothDone) {
     await query(`UPDATE offers SET status = 'closed' WHERE id = $1`, [trade.offer_id]);
+    const feeAmt = Number(trade.fee_amount || 0);
+    if (feeAmt > 0 && ADMIN_IDS.size > 0) {
+      const firstAdminTgId = [...ADMIN_IDS][0];
+      const col = trade.token === 'USDT' ? 'usdt_balance' : trade.token === 'SOL' ? 'sol_balance' : 'btc_balance';
+      await query(
+        `UPDATE wallets SET ${col} = ${col} + $1, updated_at = now()
+          WHERE user_id = (SELECT id FROM users WHERE telegram_id = $2 LIMIT 1)`,
+        [feeAmt, firstAdminTgId]
+      ).catch(() => {});
+    }
     await query(
       `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1, $2, $3)`,
-      [trade.id, req.user.id, `🎉 ${isSeller ? 'Seller' : 'Buyer'} tapped "Payment Done". Both parties confirmed — Trade Completed & Funds Released!`]
+      [trade.id, req.user.id, `🎉 ${isSeller ? 'Seller' : 'Buyer'} tapped "Payment Done". Both parties confirmed — Trade Completed & Funds Released! (Platform Fee: ${Number(trade.fee_amount || 0)} ${trade.token})`]
     );
   } else {
     await query(
@@ -440,6 +479,21 @@ api.post('/trades/:id/dispute', wrap(async (req, res) => {
 }));
 
 // ---------- admin / arbiter ----------
+api.post('/admin/settings/fee', requireAdmin, wrap(async (req, res) => {
+  const pct = Number(req.body?.fee_percent);
+  if (!Number.isFinite(pct) || pct < 0 || pct > 20) {
+    return res.status(400).json({ error: 'fee_must_be_between_0_and_20' });
+  }
+  const cleanPct = Number(pct.toFixed(3));
+  await query(
+    `INSERT INTO platform_settings (id, fee_percent, updated_at)
+     VALUES (1, $1, now())
+     ON CONFLICT (id) DO UPDATE SET fee_percent = EXCLUDED.fee_percent, updated_at = now()`,
+    [cleanPct]
+  );
+  res.json({ fee_percent: cleanPct });
+}));
+
 api.get('/admin/disputes', requireAdmin, wrap(async (_req, res) => {
   const { rows } = await query(
     `SELECT d.*, t.chain, t.token, t.amount, t.onchain_deal_id, t.contract_address
@@ -450,7 +504,17 @@ api.get('/admin/disputes', requireAdmin, wrap(async (_req, res) => {
     `SELECT dp.*, u.username FROM deposits dp JOIN users u ON u.id = dp.user_id
       WHERE dp.status = 'pending' ORDER BY dp.created_at ASC LIMIT 100`
   );
-  res.json({ disputes: rows, pending_deposits: depRows.rows });
+  const feeStats = await query(
+    `SELECT token, COALESCE(SUM(fee_amount), 0) AS total_fees, COUNT(*) AS completed_trades
+       FROM trades WHERE status = 'released' GROUP BY token`
+  );
+  const currentFee = await getPlatformFeePercent();
+  res.json({
+    disputes: rows,
+    pending_deposits: depRows.rows,
+    fee_percent: currentFee,
+    fee_revenue: feeStats.rows,
+  });
 }));
 
 api.post('/admin/deposits/:id/approve', requireAdmin, wrap(async (req, res) => {
