@@ -52,8 +52,13 @@ app.use(rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: true, legacyH
 query(`
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS payment_qr TEXT;
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS upi_id TEXT;
+  ALTER TABLE offers ADD COLUMN IF NOT EXISTS giftcard_brand TEXT;
+  ALTER TABLE offers ADD COLUMN IF NOT EXISTS giftcard_country TEXT;
   ALTER TABLE trades ADD COLUMN IF NOT EXISTS payment_qr TEXT;
   ALTER TABLE trades ADD COLUMN IF NOT EXISTS upi_id TEXT;
+  ALTER TABLE trades ADD COLUMN IF NOT EXISTS giftcard_brand TEXT;
+  ALTER TABLE trades ADD COLUMN IF NOT EXISTS giftcard_country TEXT;
+  ALTER TABLE trades ADD COLUMN IF NOT EXISTS giftcard_proof JSONB;
   ALTER TABLE trades ADD COLUMN IF NOT EXISTS buyer_payment_done BOOLEAN NOT NULL DEFAULT FALSE;
   ALTER TABLE trades ADD COLUMN IF NOT EXISTS seller_payment_done BOOLEAN NOT NULL DEFAULT FALSE;
   ALTER TABLE trades ADD COLUMN IF NOT EXISTS fee_percent NUMERIC(6, 3) NOT NULL DEFAULT 0.5;
@@ -247,7 +252,8 @@ api.get('/offers', wrap(async (req, res) => {
   const { chain, payment_type } = req.query;
   const { rows } = await query(
     `SELECT o.id, o.seller_id, o.chain, o.token, o.amount, o.payment_type, o.payment_method, o.price,
-            o.price_currency, o.terms, o.upi_id, (o.payment_qr IS NOT NULL) AS has_qr, o.created_at, u.username AS seller_username
+            o.price_currency, o.terms, o.upi_id, o.giftcard_brand, o.giftcard_country,
+            (o.payment_qr IS NOT NULL) AS has_qr, o.created_at, u.username AS seller_username
        FROM offers o JOIN users u ON u.id = o.seller_id
       WHERE o.status = 'open'
         AND ($1::text IS NULL OR o.chain = $1)
@@ -270,12 +276,19 @@ api.post('/offers', wrap(async (req, res) => {
       || !isValidQr(b.payment_qr)) {
     return res.status(400).json({ error: 'invalid_offer' });
   }
+  if (b.payment_type === 'giftcard') {
+    if (!isText(b.giftcard_brand, 60) || !isText(b.giftcard_country, 30)) {
+      return res.status(400).json({ error: 'giftcard_brand_and_country_required' });
+    }
+  }
   const upiId = isText(b.upi_id, 120) ? b.upi_id.trim() : null;
+  const gcBrand = b.payment_type === 'giftcard' && isText(b.giftcard_brand, 60) ? b.giftcard_brand.trim() : null;
+  const gcCountry = b.payment_type === 'giftcard' && isText(b.giftcard_country, 30) ? b.giftcard_country.trim().toUpperCase() : null;
   const { rows } = await query(
-    `INSERT INTO offers (seller_id, chain, token, amount, payment_type, payment_method, price, price_currency, terms, payment_qr, upi_id)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+    `INSERT INTO offers (seller_id, chain, token, amount, payment_type, payment_method, price, price_currency, terms, payment_qr, upi_id, giftcard_brand, giftcard_country)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
     [req.user.id, b.chain, token, b.amount, b.payment_type, b.payment_method.trim(),
-     b.price, b.price_currency.toUpperCase(), b.terms?.trim() ?? null, b.payment_qr ?? null, upiId]
+     b.price, b.price_currency.toUpperCase(), b.terms?.trim() ?? null, b.payment_qr ?? null, upiId, gcBrand, gcCountry]
   );
   res.status(201).json({ offer: rows[0] });
 }));
@@ -296,9 +309,9 @@ api.post('/offers/:id/accept', wrap(async (req, res) => {
 
     await client.query(`UPDATE offers SET status = 'in_trade' WHERE id = $1`, [offer.id]);
     const t = await client.query(
-      `INSERT INTO trades (offer_id, seller_id, buyer_id, chain, token, amount, fee_percent, fee_amount, net_amount, payment_qr, upi_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
-      [offer.id, offer.seller_id, req.user.id, offer.chain, offer.token, offer.amount, feePercent, feeAmount, netAmount, offer.payment_qr ?? null, offer.upi_id ?? null]
+      `INSERT INTO trades (offer_id, seller_id, buyer_id, chain, token, amount, fee_percent, fee_amount, net_amount, payment_qr, upi_id, giftcard_brand, giftcard_country)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+      [offer.id, offer.seller_id, req.user.id, offer.chain, offer.token, offer.amount, feePercent, feeAmount, netAmount, offer.payment_qr ?? null, offer.upi_id ?? null, offer.giftcard_brand ?? null, offer.giftcard_country ?? null]
     );
     await client.query('COMMIT');
     res.status(201).json({ trade: t.rows[0] });
@@ -352,6 +365,37 @@ api.post('/trades/:id/upi', wrap(async (req, res) => {
   res.json({ trade: rows[0] });
 }));
 
+api.post('/trades/:id/giftcard-proof', wrap(async (req, res) => {
+  const trade = await loadTrade(req, res);
+  if (!trade) return;
+  if (trade.buyer_id !== req.user.id) return res.status(403).json({ error: 'buyer_only' });
+  if (['released', 'cancelled', 'refunded'].includes(trade.status)) {
+    return res.status(409).json({ error: 'trade_already_closed' });
+  }
+  const { card_code, card_photo, receipt_photo, note } = req.body || {};
+  if (!isText(card_code, 160)) return res.status(400).json({ error: 'giftcard_code_required' });
+  if (!card_photo || !isValidQr(card_photo)) return res.status(400).json({ error: 'valid_card_photo_required' });
+  if (!receipt_photo || !isValidQr(receipt_photo)) return res.status(400).json({ error: 'valid_receipt_photo_required' });
+
+  const proofPayload = {
+    card_code: card_code.trim(),
+    card_photo,
+    receipt_photo,
+    note: isText(note, 300) ? note.trim() : null,
+    submitted_at: new Date().toISOString(),
+  };
+
+  const { rows } = await query(
+    `UPDATE trades SET giftcard_proof = $1::jsonb WHERE id = $2 RETURNING *`,
+    [JSON.stringify(proofPayload), trade.id]
+  );
+  await query(
+    `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1, $2, $3)`,
+    [trade.id, req.user.id, '🎁 Buyer submitted Gift Card Proof (Card Photo + Purchase Receipt + Code). Seller: please redeem & verify before tapping Payment Done.']
+  );
+  res.json({ trade: rows[0] });
+}));
+
 api.post('/trades/:id/qr', wrap(async (req, res) => {
   const trade = await loadTrade(req, res);
   if (!trade) return;
@@ -400,6 +444,10 @@ api.post('/trades/:id/payment-done', wrap(async (req, res) => {
   const isBuyer = trade.buyer_id === req.user.id;
   if (!isSeller && !isBuyer) return res.status(403).json({ error: 'not_party' });
 
+  if (isBuyer && trade.giftcard_brand && !trade.giftcard_proof) {
+    return res.status(400).json({ error: 'submit_giftcard_photo_receipt_and_code_first' });
+  }
+
   const buyerDone = isBuyer ? true : Boolean(trade.buyer_payment_done);
   const sellerDone = isSeller ? true : Boolean(trade.seller_payment_done);
   const bothDone = buyerDone && sellerDone;
@@ -418,6 +466,12 @@ api.post('/trades/:id/payment-done', wrap(async (req, res) => {
 
   if (bothDone) {
     await query(`UPDATE offers SET status = 'closed' WHERE id = $1`, [trade.offer_id]);
+    if (trade.giftcard_proof) {
+      await query(
+        `UPDATE trades SET giftcard_proof = '{"wiped":true}'::jsonb WHERE id = $1`,
+        [trade.id]
+      );
+    }
     const feeAmt = Number(trade.fee_amount || 0);
     if (feeAmt > 0 && ADMIN_IDS.size > 0) {
       const firstAdminTgId = [...ADMIN_IDS][0];
