@@ -13,6 +13,51 @@ const ADMIN_IDS = new Set(
   (process.env.ADMIN_TELEGRAM_IDS || '').split(',').map((s) => s.trim()).filter(Boolean)
 );
 
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+async function notifyTelegram(telegramId, htmlText, buttonText = 'Open EscrowX') {
+  if (!telegramId || !BOT_TOKEN) return;
+  try {
+    const payload = {
+      chat_id: String(telegramId),
+      text: htmlText,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    };
+    if (WEBAPP_URL && WEBAPP_URL.startsWith('https://')) {
+      payload.reply_markup = {
+        inline_keyboard: [[{ text: buttonText, web_app: { url: WEBAPP_URL } }]],
+      };
+    }
+    await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    console.error('Telegram notify error:', err.message);
+  }
+}
+
+async function notifyUserById(userId, htmlText, buttonText = 'Open Trade Room') {
+  if (!userId) return;
+  const { rows } = await query(`SELECT telegram_id FROM users WHERE id = $1`, [userId]).catch(() => ({ rows: [] }));
+  if (rows[0]?.telegram_id) {
+    await notifyTelegram(rows[0].telegram_id, htmlText, buttonText);
+  }
+}
+
+function notifyAdmins(htmlText, buttonText = 'Open Arbiter Panel') {
+  for (const adminTgId of ADMIN_IDS) {
+    notifyTelegram(adminTgId, htmlText, buttonText);
+  }
+}
+
 // Strictly allowed deposit wallets & supported coins
 const DEPOSIT_WALLETS = {
   USDT_TRC20: {
@@ -224,6 +269,12 @@ api.post('/wallet/withdraw', wrap(async (req, res) => {
       [req.user.id, asset.id, asset.coin, asset.network, to_address.trim(), amt]
     );
     await client.query('COMMIT');
+    notifyAdmins(
+      `💸 <b>New Withdrawal Request #${rows[0].id}</b>\n` +
+      `User: @${escapeHtml(req.user.username || req.user.first_name || req.user.id)}\n` +
+      `Amount: <b>${Number(rows[0].amount)} ${escapeHtml(rows[0].coin)}</b> (${escapeHtml(rows[0].network)})\n` +
+      `Address: <code>${escapeHtml(rows[0].to_address)}</code>`
+    );
     res.status(201).json({ withdrawal: rows[0] });
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
@@ -244,6 +295,12 @@ api.post('/wallet/deposit', wrap(async (req, res) => {
     `INSERT INTO deposits (user_id, asset_key, coin, network, deposit_address, amount, tx_hash)
      VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
     [req.user.id, asset.id, asset.coin, asset.network, asset.address, amount, tx_hash.trim()]
+  );
+  notifyAdmins(
+    `📥 <b>New Deposit Proof #${rows[0].id}</b>\n` +
+    `User: @${escapeHtml(req.user.username || req.user.first_name || req.user.id)}\n` +
+    `Amount: <b>${Number(rows[0].amount)} ${escapeHtml(rows[0].coin)}</b> (${escapeHtml(rows[0].network)})\n` +
+    `TXID: <code>${escapeHtml(rows[0].tx_hash)}</code>`
   );
   res.status(201).json({ deposit: rows[0] });
 }));
@@ -329,6 +386,13 @@ api.post('/offers/:id/accept', wrap(async (req, res) => {
       [offer.id, offer.seller_id, req.user.id, offer.chain, offer.token, offer.amount, feePercent, feeAmount, netAmount, offer.payment_qr ?? null, offer.upi_id ?? null, offer.giftcard_brand ?? null, offer.giftcard_country ?? null]
     );
     await client.query('COMMIT');
+    const buyerName = escapeHtml(req.user.username ? `@${req.user.username}` : (req.user.first_name || `UID #${req.user.id}`));
+    notifyUserById(
+      offer.seller_id,
+      `🤝 <b>New P2P Order #${t.rows[0].id}!</b>\n` +
+      `Buyer ${buyerName} matched your offer for <b>${Number(offer.amount)} ${escapeHtml(offer.token)}</b> (${escapeHtml(offer.chain.toUpperCase())}).\n` +
+      `Open the Trade Room to share/verify payment details.`
+    );
     res.status(201).json({ trade: t.rows[0] });
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
@@ -377,6 +441,12 @@ api.post('/trades/:id/upi', wrap(async (req, res) => {
     `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1, $2, $3)`,
     [trade.id, req.user.id, `💳 Seller updated UPI ID for receiving INR: ${upi.trim()}`]
   );
+  notifyUserById(
+    trade.buyer_id,
+    `💳 <b>Seller Shared UPI ID (Order #${trade.id})</b>\n` +
+    `UPI: <code>${escapeHtml(upi.trim())}</code>\n` +
+    `Complete your INR payment and tap <b>Payment Done</b>.`
+  );
   res.json({ trade: rows[0] });
 }));
 
@@ -408,6 +478,12 @@ api.post('/trades/:id/giftcard-proof', wrap(async (req, res) => {
     `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1, $2, $3)`,
     [trade.id, req.user.id, '🎁 Buyer submitted Gift Card Proof (Card Photo + Purchase Receipt + Code). Seller: please redeem & verify before tapping Payment Done.']
   );
+  notifyUserById(
+    trade.seller_id,
+    `🎁 <b>Gift Card Proof Submitted (Order #${trade.id})</b>\n` +
+    `The buyer uploaded the <b>Card Photo, Purchase Receipt &amp; Code</b> for ${escapeHtml(trade.giftcard_brand || 'Gift Card')}.\n` +
+    `Verify and redeem the card before tapping <b>Payment Done</b>.`
+  );
   res.json({ trade: rows[0] });
 }));
 
@@ -425,6 +501,11 @@ api.post('/trades/:id/qr', wrap(async (req, res) => {
   await query(
     `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1, $2, $3)`,
     [trade.id, req.user.id, '📷 Seller uploaded Payment QR code for receiving INR.']
+  );
+  notifyUserById(
+    trade.buyer_id,
+    `📷 <b>Seller Uploaded INR Payment QR (Order #${trade.id})</b>\n` +
+    `Open the Trade Room to scan/download the QR and pay.`
   );
   res.json({ trade: rows[0] });
 }));
@@ -501,10 +582,22 @@ api.post('/trades/:id/payment-done', wrap(async (req, res) => {
       `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1, $2, $3)`,
       [trade.id, req.user.id, `🎉 ${isSeller ? 'Seller' : 'Buyer'} tapped "Payment Done". Both parties confirmed — Trade Completed & Funds Released! (Platform Fee: ${Number(trade.fee_amount || 0)} ${trade.token})`]
     );
+    const doneBanner =
+      `🎉 <b>Order #${trade.id} Completed!</b>\n` +
+      `Both parties confirmed payment for <b>${Number(trade.amount)} ${escapeHtml(trade.token)}</b>.\n` +
+      `Net Release: <b>${Number(trade.net_amount ?? trade.amount)} ${escapeHtml(trade.token)}</b>`;
+    notifyUserById(trade.buyer_id, doneBanner, 'View Orders');
+    notifyUserById(trade.seller_id, doneBanner, 'View Orders');
   } else {
     await query(
       `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1, $2, $3)`,
       [trade.id, req.user.id, `✅ ${isSeller ? 'Seller' : 'Buyer'} tapped "Payment Done". Waiting for counterparty confirmation.`]
+    );
+    const otherUserId = isSeller ? trade.buyer_id : trade.seller_id;
+    notifyUserById(
+      otherUserId,
+      `✅ <b>${isSeller ? 'Seller' : 'Buyer'} Confirmed Payment Done (Order #${trade.id})</b>\n` +
+      `Please verify and tap <b>Payment Done</b> in the Trade Room to complete the trade.`
     );
   }
 
@@ -537,6 +630,17 @@ api.post('/trades/:id/payment-not-received', wrap(async (req, res) => {
   await query(
     `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1, $2, $3)`,
     [trade.id, req.user.id, `🚨 ${isSeller ? 'Seller' : 'Buyer'} tapped "Payment Not Received". Trade frozen & sent to Admin Arbiter.`]
+  );
+  const otherPartyId = isSeller ? trade.buyer_id : trade.seller_id;
+  notifyUserById(
+    otherPartyId,
+    `🚨 <b>Dispute Opened on Order #${trade.id}</b>\n` +
+    `${isSeller ? 'Seller' : 'Buyer'} reported <b>Payment Not Received</b>. The trade is frozen for Arbiter review.`
+  );
+  notifyAdmins(
+    `🚨 <b>New Dispute on Order #${trade.id}</b>\n` +
+    `Asset: <b>${Number(trade.amount)} ${escapeHtml(trade.token)}</b>\n` +
+    `Reason: ${escapeHtml(reason)}`
   );
 
   res.json({ trade: rows[0] });
@@ -584,6 +688,13 @@ api.post('/trades/:id/messages', wrap(async (req, res) => {
   const { rows } = await query(
     `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1,$2,$3) RETURNING id, sender_id, body, created_at`,
     [trade.id, req.user.id, req.body.body.trim()]
+  );
+  const recipientId = trade.seller_id === req.user.id ? trade.buyer_id : trade.seller_id;
+  const senderLabel = escapeHtml(req.user.username ? `@${req.user.username}` : (req.user.first_name || `UID #${req.user.id}`));
+  notifyUserById(
+    recipientId,
+    `💬 <b>New Message on Order #${trade.id}</b> from ${senderLabel}:\n` +
+    `<i>"${escapeHtml(req.body.body.trim().slice(0, 220))}"</i>`
   );
   res.status(201).json({ message: rows[0] });
 }));
@@ -654,6 +765,13 @@ api.post('/admin/withdrawals/:id/approve', requireAdmin, wrap(async (req, res) =
     [txHash, req.params.id]
   );
   if (!rows[0]) return res.status(409).json({ error: 'withdrawal_unavailable' });
+  notifyUserById(
+    rows[0].user_id,
+    `✅ <b>Withdrawal Paid (#${rows[0].id})</b>\n` +
+    `Sent <b>${Number(rows[0].amount)} ${escapeHtml(rows[0].coin)}</b> (${escapeHtml(rows[0].network)}) to <code>${escapeHtml(rows[0].to_address)}</code>` +
+    (txHash ? `\nTXID: <code>${escapeHtml(txHash)}</code>` : ''),
+    'Open Wallet'
+  );
   res.json({ ok: true, withdrawal: rows[0] });
 }));
 
@@ -671,6 +789,12 @@ api.post('/admin/withdrawals/:id/reject', requireAdmin, wrap(async (req, res) =>
       [wd.amount, wd.user_id]
     );
     await client.query('COMMIT');
+    notifyUserById(
+      wd.user_id,
+      `⚠️ <b>Withdrawal Rejected &amp; Refunded (#${wd.id})</b>\n` +
+      `<b>${Number(wd.amount)} ${escapeHtml(wd.coin)}</b> has been refunded back to your EscrowX wallet.`,
+      'Open Wallet'
+    );
     res.json({ ok: true });
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
@@ -695,6 +819,12 @@ api.post('/admin/deposits/:id/approve', requireAdmin, wrap(async (req, res) => {
       [dep.amount, dep.user_id]
     );
     await client.query('COMMIT');
+    notifyUserById(
+      dep.user_id,
+      `💰 <b>Deposit Credited (#${dep.id})</b>\n` +
+      `<b>+${Number(dep.amount)} ${escapeHtml(dep.coin)}</b> (${escapeHtml(dep.network)}) has been added to your EscrowX balance!`,
+      'Open Wallet'
+    );
     res.json({ ok: true });
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
