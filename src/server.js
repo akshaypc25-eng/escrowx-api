@@ -95,6 +95,7 @@ app.use(rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: true, legacyH
 
 async function runMigrations() {
   await query(`
+  ALTER TABLE users ADD COLUMN IF NOT EXISTS zero_fee_passes INT NOT NULL DEFAULT 0;
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS payment_qr TEXT;
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS upi_id TEXT;
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS giftcard_brand TEXT;
@@ -172,7 +173,7 @@ async function auth(req, res, next) {
     `INSERT INTO users (telegram_id, username, first_name)
      VALUES ($1, $2, $3)
      ON CONFLICT (telegram_id) DO UPDATE SET username = EXCLUDED.username, first_name = EXCLUDED.first_name
-     RETURNING id, telegram_id, username, first_name, is_banned`,
+     RETURNING id, telegram_id, username, first_name, is_banned, zero_fee_passes`,
     [tgUser.id, tgUser.username ?? null, tgUser.first_name ?? null]
   );
   const user = rows[0];
@@ -219,6 +220,16 @@ api.get('/me', wrap(async (req, res) => {
 api.get('/settings/fee', wrap(async (_req, res) => {
   const feePercent = await getPlatformFeePercent();
   res.json({ fee_percent: feePercent });
+}));
+
+api.post('/rewards/claim-zero-fee', wrap(async (req, res) => {
+  const { rows } = await query(
+    `UPDATE users SET zero_fee_passes = LEAST(zero_fee_passes + 1, 5)
+      WHERE id = $1
+      RETURNING zero_fee_passes`,
+    [req.user.id]
+  );
+  res.json({ ok: true, zero_fee_passes: rows[0]?.zero_fee_passes ?? 1 });
 }));
 
 // ---------- user wallet & deposits ----------
@@ -374,7 +385,15 @@ api.post('/offers/:id/accept', wrap(async (req, res) => {
     if (!offer || offer.status !== 'open') { await client.query('ROLLBACK'); return res.status(409).json({ error: 'offer_unavailable' }); }
     if (offer.seller_id === req.user.id) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'own_offer' }); }
 
-    const feePercent = await getPlatformFeePercent(client);
+    let feePercent = await getPlatformFeePercent(client);
+    const { rows: buyerPassRows } = await client.query(
+      `SELECT zero_fee_passes FROM users WHERE id = $1 FOR UPDATE`,
+      [req.user.id]
+    );
+    if ((buyerPassRows[0]?.zero_fee_passes || 0) > 0) {
+      await client.query(`UPDATE users SET zero_fee_passes = zero_fee_passes - 1 WHERE id = $1`, [req.user.id]);
+      feePercent = 0;
+    }
     const grossAmt = Number(offer.amount);
     const feeAmount = Number(((grossAmt * feePercent) / 100).toFixed(8));
     const netAmount = Number((grossAmt - feeAmount).toFixed(8));
