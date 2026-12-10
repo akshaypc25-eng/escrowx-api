@@ -13,16 +13,71 @@ const ADMIN_IDS = new Set(
   (process.env.ADMIN_TELEGRAM_IDS || '').split(',').map((s) => s.trim()).filter(Boolean)
 );
 
+// Strictly allowed deposit wallets & supported coins
+const DEPOSIT_WALLETS = {
+  USDT_TRC20: {
+    id: 'USDT_TRC20',
+    coin: 'USDT',
+    network: 'TRON (TRC20)',
+    address: 'TJAQXhpn9Cnoan7oFQk616vB5hJYzAMBWr',
+  },
+  USDT_ERC20: {
+    id: 'USDT_ERC20',
+    coin: 'USDT',
+    network: 'Ethereum (ERC20)',
+    address: '0x4cc351ff40c6490431d975c0b572b163bfb54817',
+  },
+  SOL: {
+    id: 'SOL',
+    coin: 'SOL',
+    network: 'Solana',
+    address: 'e3QFBZ83aETTmU2eFxvCYybyjW8dFMFzqGFSBsjsaMr',
+  },
+  BTC: {
+    id: 'BTC',
+    coin: 'BTC',
+    network: 'Bitcoin',
+    address: '1K7jJNvEB2tGfg1nKE8BM1NRezFzs2RGea',
+  },
+};
+
 const app = express();
-app.set('trust proxy', 1); // Render/Railway sit behind a proxy
+app.set('trust proxy', 1);
 app.use(helmet());
 app.use(cors({ origin: WEBAPP_URL || false }));
-app.use(express.json({ limit: '50kb' }));
+app.use(express.json({ limit: '2mb' }));
 app.use(rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: true, legacyHeaders: false }));
+
+// Auto-migrate database tables for QR codes, user balances, and deposits
+query(`
+  ALTER TABLE offers ADD COLUMN IF NOT EXISTS payment_qr TEXT;
+  ALTER TABLE trades ADD COLUMN IF NOT EXISTS payment_qr TEXT;
+
+  CREATE TABLE IF NOT EXISTS wallets (
+    user_id BIGINT PRIMARY KEY REFERENCES users(id),
+    usdt_balance NUMERIC(38, 6) NOT NULL DEFAULT 0,
+    sol_balance NUMERIC(38, 6) NOT NULL DEFAULT 0,
+    btc_balance NUMERIC(38, 8) NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
+
+  CREATE TABLE IF NOT EXISTS deposits (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES users(id),
+    asset_key TEXT NOT NULL,
+    coin TEXT NOT NULL,
+    network TEXT NOT NULL,
+    deposit_address TEXT NOT NULL,
+    amount NUMERIC(38, 8) NOT NULL CHECK (amount > 0),
+    tx_hash TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'credited', 'rejected')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
+`).catch((e) => console.error('Schema migration warning:', e.message));
 
 app.get('/health', (_req, res) => res.json({ ok: true }));
 
-// ---------- auth: every /api request must carry verified Telegram initData ----------
+// ---------- auth ----------
 async function auth(req, res, next) {
   const header = req.get('authorization') || '';
   const initData = header.startsWith('tma ') ? header.slice(4) : '';
@@ -38,6 +93,10 @@ async function auth(req, res, next) {
   );
   const user = rows[0];
   if (user.is_banned) return res.status(403).json({ error: 'banned' });
+
+  // Ensure every account automatically gets a wallet record
+  await query(`INSERT INTO wallets (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING`, [user.id]);
+
   req.user = user;
   req.isAdmin = ADMIN_IDS.has(String(user.telegram_id));
   next();
@@ -46,22 +105,54 @@ async function auth(req, res, next) {
 const wrap = (fn) => (req, res, next) => fn(req, res, next).catch(next);
 const requireAdmin = (req, res, next) => (req.isAdmin ? next() : res.status(403).json({ error: 'admin_only' }));
 
-const CHAINS = ['evm', 'tron'];
+// Strictly restrict offers & trades to USDT, SOL, and BTC only
+const ALLOWED_TOKENS = ['USDT', 'SOL', 'BTC'];
+const CHAINS = ['evm', 'tron', 'solana', 'bitcoin'];
 const PAYMENT_TYPES = ['fiat', 'giftcard', 'crypto'];
-const isPosNum = (v) => typeof v === 'number' ? Number.isFinite(v) && v > 0 : typeof v === 'string' && /^\d+(\.\d{1,6})?$/.test(v) && Number(v) > 0;
+const isPosNum = (v) => typeof v === 'number' ? Number.isFinite(v) && v > 0 : typeof v === 'string' && /^\d+(\.\d{1,8})?$/.test(v) && Number(v) > 0;
 const isText = (v, max) => typeof v === 'string' && v.trim().length > 0 && v.length <= max;
+const isValidQr = (v) => v == null || (typeof v === 'string' && v.startsWith('data:image/') && v.length <= 1_500_000);
 
 const api = express.Router();
 api.use(wrap(auth));
 
 api.get('/me', (req, res) => res.json({ user: req.user, isAdmin: req.isAdmin }));
 
+// ---------- user wallet & deposits ----------
+api.get('/wallet', wrap(async (req, res) => {
+  const { rows } = await query(`SELECT * FROM wallets WHERE user_id = $1`, [req.user.id]);
+  const depRows = await query(
+    `SELECT * FROM deposits WHERE user_id = $1 ORDER BY created_at DESC LIMIT 25`,
+    [req.user.id]
+  );
+  res.json({
+    wallet: rows[0],
+    supported_deposits: Object.values(DEPOSIT_WALLETS),
+    deposits: depRows.rows,
+  });
+}));
+
+api.post('/wallet/deposit', wrap(async (req, res) => {
+  const { asset_key, amount, tx_hash } = req.body || {};
+  const asset = DEPOSIT_WALLETS[asset_key];
+  if (!asset) return res.status(400).json({ error: 'unsupported_coin_or_network' });
+  if (!isPosNum(amount)) return res.status(400).json({ error: 'invalid_amount' });
+  if (!isText(tx_hash, 140)) return res.status(400).json({ error: 'tx_hash_required' });
+
+  const { rows } = await query(
+    `INSERT INTO deposits (user_id, asset_key, coin, network, deposit_address, amount, tx_hash)
+     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+    [req.user.id, asset.id, asset.coin, asset.network, asset.address, amount, tx_hash.trim()]
+  );
+  res.status(201).json({ deposit: rows[0] });
+}));
+
 // ---------- offers ----------
 api.get('/offers', wrap(async (req, res) => {
   const { chain, payment_type } = req.query;
   const { rows } = await query(
-    `SELECT o.id, o.chain, o.token, o.amount, o.payment_type, o.payment_method, o.price,
-            o.price_currency, o.terms, o.created_at, u.username AS seller_username
+    `SELECT o.id, o.seller_id, o.chain, o.token, o.amount, o.payment_type, o.payment_method, o.price,
+            o.price_currency, o.terms, (o.payment_qr IS NOT NULL) AS has_qr, o.created_at, u.username AS seller_username
        FROM offers o JOIN users u ON u.id = o.seller_id
       WHERE o.status = 'open'
         AND ($1::text IS NULL OR o.chain = $1)
@@ -74,21 +165,26 @@ api.get('/offers', wrap(async (req, res) => {
 
 api.post('/offers', wrap(async (req, res) => {
   const b = req.body || {};
+  const token = typeof b.token === 'string' ? b.token.trim().toUpperCase() : '';
+  if (!ALLOWED_TOKENS.includes(token)) {
+    return res.status(400).json({ error: 'only_USDT_SOL_BTC_allowed' });
+  }
   if (!CHAINS.includes(b.chain) || !PAYMENT_TYPES.includes(b.payment_type)
-      || !isText(b.token, 12) || !isText(b.payment_method, 60) || !isText(b.price_currency, 8)
-      || !isPosNum(b.amount) || !isPosNum(b.price) || (b.terms != null && !isText(b.terms, 500))) {
+      || !isText(b.payment_method, 60) || !isText(b.price_currency, 8)
+      || !isPosNum(b.amount) || !isPosNum(b.price) || (b.terms != null && !isText(b.terms, 500))
+      || !isValidQr(b.payment_qr)) {
     return res.status(400).json({ error: 'invalid_offer' });
   }
   const { rows } = await query(
-    `INSERT INTO offers (seller_id, chain, token, amount, payment_type, payment_method, price, price_currency, terms)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
-    [req.user.id, b.chain, b.token.toUpperCase(), b.amount, b.payment_type, b.payment_method.trim(),
-     b.price, b.price_currency.toUpperCase(), b.terms?.trim() ?? null]
+    `INSERT INTO offers (seller_id, chain, token, amount, payment_type, payment_method, price, price_currency, terms, payment_qr)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+    [req.user.id, b.chain, token, b.amount, b.payment_type, b.payment_method.trim(),
+     b.price, b.price_currency.toUpperCase(), b.terms?.trim() ?? null, b.payment_qr ?? null]
   );
   res.status(201).json({ offer: rows[0] });
 }));
 
-// Buyer accepts an offer -> trade is created; seller then locks funds on-chain.
+// Buyer accepts an offer -> trade is created
 api.post('/offers/:id/accept', wrap(async (req, res) => {
   const client = await pool.connect();
   try {
@@ -100,9 +196,9 @@ api.post('/offers/:id/accept', wrap(async (req, res) => {
 
     await client.query(`UPDATE offers SET status = 'in_trade' WHERE id = $1`, [offer.id]);
     const t = await client.query(
-      `INSERT INTO trades (offer_id, seller_id, buyer_id, chain, token, amount)
-       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-      [offer.id, offer.seller_id, req.user.id, offer.chain, offer.token, offer.amount]
+      `INSERT INTO trades (offer_id, seller_id, buyer_id, chain, token, amount, payment_qr)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      [offer.id, offer.seller_id, req.user.id, offer.chain, offer.token, offer.amount, offer.payment_qr ?? null]
     );
     await client.query('COMMIT');
     res.status(201).json({ trade: t.rows[0] });
@@ -125,7 +221,8 @@ async function loadTrade(req, res) {
 
 api.get('/trades', wrap(async (req, res) => {
   const { rows } = await query(
-    `SELECT * FROM trades WHERE seller_id = $1 OR buyer_id = $1 ORDER BY created_at DESC LIMIT 50`,
+    `SELECT id, offer_id, seller_id, buyer_id, chain, token, amount, status, created_at, (payment_qr IS NOT NULL) AS has_qr
+       FROM trades WHERE seller_id = $1 OR buyer_id = $1 ORDER BY created_at DESC LIMIT 50`,
     [req.user.id]
   );
   res.json({ trades: rows });
@@ -134,6 +231,76 @@ api.get('/trades', wrap(async (req, res) => {
 api.get('/trades/:id', wrap(async (req, res) => {
   const trade = await loadTrade(req, res);
   if (trade) res.json({ trade });
+}));
+
+api.post('/trades/:id/qr', wrap(async (req, res) => {
+  const trade = await loadTrade(req, res);
+  if (!trade) return;
+  if (trade.seller_id !== req.user.id) return res.status(403).json({ error: 'seller_only' });
+  const qr = req.body?.payment_qr;
+  if (!qr || !isValidQr(qr)) return res.status(400).json({ error: 'invalid_qr_image' });
+
+  const { rows } = await query(
+    `UPDATE trades SET payment_qr = $1 WHERE id = $2 RETURNING *`,
+    [qr, trade.id]
+  );
+  await query(
+    `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1, $2, $3)`,
+    [trade.id, req.user.id, '📷 Seller uploaded Payment QR code for receiving INR.']
+  );
+  res.json({ trade: rows[0] });
+}));
+
+api.post('/trades/:id/fund', wrap(async (req, res) => {
+  const trade = await loadTrade(req, res);
+  if (!trade) return;
+  if (trade.seller_id !== req.user.id) return res.status(403).json({ error: 'seller_only' });
+  if (trade.status !== 'pending_funding') return res.status(409).json({ error: 'bad_status' });
+
+  const { rows } = await query(
+    `UPDATE trades SET status = 'funded' WHERE id = $1 RETURNING *`,
+    [trade.id]
+  );
+  await query(
+    `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1, $2, $3)`,
+    [trade.id, req.user.id, '✅ Seller locked funds in escrow.']
+  );
+  res.json({ trade: rows[0] });
+}));
+
+api.post('/trades/:id/pay', wrap(async (req, res) => {
+  const trade = await loadTrade(req, res);
+  if (!trade) return;
+  if (trade.buyer_id !== req.user.id) return res.status(403).json({ error: 'buyer_only' });
+  if (trade.status !== 'funded') return res.status(409).json({ error: 'bad_status' });
+
+  const { rows } = await query(
+    `UPDATE trades SET status = 'paid' WHERE id = $1 RETURNING *`,
+    [trade.id]
+  );
+  await query(
+    `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1, $2, $3)`,
+    [trade.id, req.user.id, '💸 Buyer marked: Payment Done.']
+  );
+  res.json({ trade: rows[0] });
+}));
+
+api.post('/trades/:id/release', wrap(async (req, res) => {
+  const trade = await loadTrade(req, res);
+  if (!trade) return;
+  if (trade.seller_id !== req.user.id) return res.status(403).json({ error: 'seller_only' });
+  if (trade.status !== 'paid') return res.status(409).json({ error: 'bad_status' });
+
+  const { rows } = await query(
+    `UPDATE trades SET status = 'released' WHERE id = $1 RETURNING *`,
+    [trade.id]
+  );
+  await query(`UPDATE offers SET status = 'closed' WHERE id = $1`, [trade.offer_id]);
+  await query(
+    `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1, $2, $3)`,
+    [trade.id, req.user.id, '🎉 Seller confirmed Payment Received & released funds!']
+  );
+  res.json({ trade: rows[0] });
 }));
 
 api.get('/trades/:id/messages', wrap(async (req, res) => {
@@ -168,7 +335,7 @@ api.post('/trades/:id/dispute', wrap(async (req, res) => {
     `INSERT INTO disputes (trade_id, opened_by, reason) VALUES ($1,$2,$3) RETURNING *`,
     [trade.id, req.user.id, req.body.reason.trim()]
   );
-  // Status moves to 'disputed' once the on-chain dispute() event is indexed.
+  await query(`UPDATE trades SET status = 'disputed' WHERE id = $1`, [trade.id]);
   res.status(201).json({ dispute: rows[0] });
 }));
 
@@ -179,7 +346,35 @@ api.get('/admin/disputes', requireAdmin, wrap(async (_req, res) => {
        FROM disputes d JOIN trades t ON t.id = d.trade_id
       WHERE d.status = 'open' ORDER BY d.created_at ASC LIMIT 100`
   );
-  res.json({ disputes: rows });
+  const depRows = await query(
+    `SELECT dp.*, u.username FROM deposits dp JOIN users u ON u.id = dp.user_id
+      WHERE dp.status = 'pending' ORDER BY dp.created_at ASC LIMIT 100`
+  );
+  res.json({ disputes: rows, pending_deposits: depRows.rows });
+}));
+
+api.post('/admin/deposits/:id/approve', requireAdmin, wrap(async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(`SELECT * FROM deposits WHERE id = $1 FOR UPDATE`, [req.params.id]);
+    const dep = rows[0];
+    if (!dep || dep.status !== 'pending') { await client.query('ROLLBACK'); return res.status(409).json({ error: 'deposit_unavailable' }); }
+
+    const col = dep.coin === 'USDT' ? 'usdt_balance' : dep.coin === 'SOL' ? 'sol_balance' : 'btc_balance';
+    await client.query(`UPDATE deposits SET status = 'credited' WHERE id = $1`, [dep.id]);
+    await client.query(
+      `UPDATE wallets SET ${col} = ${col} + $1, updated_at = now() WHERE user_id = $2`,
+      [dep.amount, dep.user_id]
+    );
+    await client.query('COMMIT');
+    res.json({ ok: true });
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
 }));
 
 api.post('/admin/disputes/:id/ban/:userId', requireAdmin, wrap(async (req, res) => {
