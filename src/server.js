@@ -95,6 +95,10 @@ app.use(rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: true, legacyH
 
 async function runMigrations() {
   await query(`
+  ALTER TABLE offers DROP CONSTRAINT IF EXISTS offers_chain_check;
+  ALTER TABLE offers ADD CONSTRAINT offers_chain_check CHECK (chain IN ('evm', 'tron', 'solana', 'bitcoin'));
+  ALTER TABLE trades DROP CONSTRAINT IF EXISTS trades_chain_check;
+  ALTER TABLE trades ADD CONSTRAINT trades_chain_check CHECK (chain IN ('evm', 'tron', 'solana', 'bitcoin'));
   ALTER TABLE users ADD COLUMN IF NOT EXISTS zero_fee_passes INT NOT NULL DEFAULT 0;
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS payment_qr TEXT;
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS upi_id TEXT;
