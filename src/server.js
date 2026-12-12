@@ -104,10 +104,16 @@ async function runMigrations() {
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS upi_id TEXT;
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS giftcard_brand TEXT;
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS giftcard_country TEXT;
+  ALTER TABLE offers ADD COLUMN IF NOT EXISTS payment_details TEXT;
+  ALTER TABLE offers ADD COLUMN IF NOT EXISTS sender_country TEXT;
+  ALTER TABLE offers ADD COLUMN IF NOT EXISTS receiver_country TEXT;
   ALTER TABLE trades ADD COLUMN IF NOT EXISTS payment_qr TEXT;
   ALTER TABLE trades ADD COLUMN IF NOT EXISTS upi_id TEXT;
   ALTER TABLE trades ADD COLUMN IF NOT EXISTS giftcard_brand TEXT;
   ALTER TABLE trades ADD COLUMN IF NOT EXISTS giftcard_country TEXT;
+  ALTER TABLE trades ADD COLUMN IF NOT EXISTS payment_details TEXT;
+  ALTER TABLE trades ADD COLUMN IF NOT EXISTS sender_country TEXT;
+  ALTER TABLE trades ADD COLUMN IF NOT EXISTS receiver_country TEXT;
   ALTER TABLE trades ADD COLUMN IF NOT EXISTS giftcard_proof JSONB;
   ALTER TABLE trades ADD COLUMN IF NOT EXISTS buyer_payment_done BOOLEAN NOT NULL DEFAULT FALSE;
   ALTER TABLE trades ADD COLUMN IF NOT EXISTS seller_payment_done BOOLEAN NOT NULL DEFAULT FALSE;
@@ -322,17 +328,20 @@ api.post('/wallet/deposit', wrap(async (req, res) => {
 
 // ---------- offers ----------
 api.get('/offers', wrap(async (req, res) => {
-  const { chain, payment_type } = req.query;
+  const { chain, payment_type, currency } = req.query;
+  const cleanCurr = typeof currency === 'string' && currency.trim().length > 0 ? currency.trim().toUpperCase() : null;
   const { rows } = await query(
     `SELECT o.id, o.seller_id, o.chain, o.token, o.amount, o.payment_type, o.payment_method, o.price,
             o.price_currency, o.terms, o.upi_id, o.giftcard_brand, o.giftcard_country,
+            o.payment_details, o.sender_country, o.receiver_country,
             (o.payment_qr IS NOT NULL) AS has_qr, o.created_at, u.username AS seller_username
        FROM offers o JOIN users u ON u.id = o.seller_id
       WHERE o.status = 'open'
         AND ($1::text IS NULL OR o.chain = $1)
         AND ($2::text IS NULL OR o.payment_type = $2)
+        AND ($3::text IS NULL OR o.price_currency = $3)
       ORDER BY o.created_at DESC LIMIT 50`,
-    [CHAINS.includes(chain) ? chain : null, PAYMENT_TYPES.includes(payment_type) ? payment_type : null]
+    [CHAINS.includes(chain) ? chain : null, PAYMENT_TYPES.includes(payment_type) ? payment_type : null, cleanCurr]
   );
   res.json({ offers: rows });
 }));
@@ -355,24 +364,27 @@ api.post('/offers', wrap(async (req, res) => {
     }
   }
   const upiId = isText(b.upi_id, 120) ? b.upi_id.trim() : null;
+  const paymentDetails = isText(b.payment_details, 600) ? b.payment_details.trim() : null;
+  const senderCountry = isText(b.sender_country, 60) ? b.sender_country.trim() : null;
+  const receiverCountry = isText(b.receiver_country, 60) ? b.receiver_country.trim() : null;
   const gcBrand = b.payment_type === 'giftcard' && isText(b.giftcard_brand, 60) ? b.giftcard_brand.trim() : null;
   const gcCountry = b.payment_type === 'giftcard' && isText(b.giftcard_country, 30) ? b.giftcard_country.trim().toUpperCase() : null;
   try {
     const { rows } = await query(
-      `INSERT INTO offers (seller_id, chain, token, amount, payment_type, payment_method, price, price_currency, terms, payment_qr, upi_id, giftcard_brand, giftcard_country)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+      `INSERT INTO offers (seller_id, chain, token, amount, payment_type, payment_method, price, price_currency, terms, payment_qr, upi_id, giftcard_brand, giftcard_country, payment_details, sender_country, receiver_country)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`,
       [req.user.id, b.chain, token, b.amount, b.payment_type, b.payment_method.trim(),
-       b.price, b.price_currency.toUpperCase(), b.terms?.trim() ?? null, b.payment_qr ?? null, upiId, gcBrand, gcCountry]
+       b.price, b.price_currency.toUpperCase(), b.terms?.trim() ?? null, b.payment_qr ?? null, upiId, gcBrand, gcCountry, paymentDetails, senderCountry, receiverCountry]
     );
     return res.status(201).json({ offer: rows[0] });
   } catch (dbErr) {
     if (dbErr.code === '42703') {
       await runMigrations();
       const { rows } = await query(
-        `INSERT INTO offers (seller_id, chain, token, amount, payment_type, payment_method, price, price_currency, terms, payment_qr, upi_id, giftcard_brand, giftcard_country)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+        `INSERT INTO offers (seller_id, chain, token, amount, payment_type, payment_method, price, price_currency, terms, payment_qr, upi_id, giftcard_brand, giftcard_country, payment_details, sender_country, receiver_country)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`,
         [req.user.id, b.chain, token, b.amount, b.payment_type, b.payment_method.trim(),
-         b.price, b.price_currency.toUpperCase(), b.terms?.trim() ?? null, b.payment_qr ?? null, upiId, gcBrand, gcCountry]
+         b.price, b.price_currency.toUpperCase(), b.terms?.trim() ?? null, b.payment_qr ?? null, upiId, gcBrand, gcCountry, paymentDetails, senderCountry, receiverCountry]
       );
       return res.status(201).json({ offer: rows[0] });
     }
@@ -404,9 +416,9 @@ api.post('/offers/:id/accept', wrap(async (req, res) => {
 
     await client.query(`UPDATE offers SET status = 'in_trade' WHERE id = $1`, [offer.id]);
     const t = await client.query(
-      `INSERT INTO trades (offer_id, seller_id, buyer_id, chain, token, amount, fee_percent, fee_amount, net_amount, payment_qr, upi_id, giftcard_brand, giftcard_country)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
-      [offer.id, offer.seller_id, req.user.id, offer.chain, offer.token, offer.amount, feePercent, feeAmount, netAmount, offer.payment_qr ?? null, offer.upi_id ?? null, offer.giftcard_brand ?? null, offer.giftcard_country ?? null]
+      `INSERT INTO trades (offer_id, seller_id, buyer_id, chain, token, amount, fee_percent, fee_amount, net_amount, payment_qr, upi_id, giftcard_brand, giftcard_country, payment_details, sender_country, receiver_country)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`,
+      [offer.id, offer.seller_id, req.user.id, offer.chain, offer.token, offer.amount, feePercent, feeAmount, netAmount, offer.payment_qr ?? null, offer.upi_id ?? null, offer.giftcard_brand ?? null, offer.giftcard_country ?? null, offer.payment_details ?? null, offer.sender_country ?? null, offer.receiver_country ?? null]
     );
     await client.query('COMMIT');
     const buyerName = escapeHtml(req.user.username ? `@${req.user.username}` : (req.user.first_name || `UID #${req.user.id}`));
@@ -447,6 +459,39 @@ api.get('/trades', wrap(async (req, res) => {
 api.get('/trades/:id', wrap(async (req, res) => {
   const trade = await loadTrade(req, res);
   if (trade) res.json({ trade });
+}));
+
+api.post('/trades/:id/payment-details', wrap(async (req, res) => {
+  const trade = await loadTrade(req, res);
+  if (!trade) return;
+  const isSeller = trade.seller_id === req.user.id;
+  const isBuyer = trade.buyer_id === req.user.id;
+  if (!isSeller && !isBuyer) return res.status(403).json({ error: 'not_party' });
+
+  const details = req.body?.payment_details;
+  if (!isText(details, 600)) return res.status(400).json({ error: 'invalid_payment_details' });
+
+  const roleLabel = isSeller ? 'Seller' : 'Buyer';
+  const stamped = `[${roleLabel}]: ${details.trim()}`;
+  const combined = trade.payment_details
+    ? `${trade.payment_details}\n${stamped}`.slice(-1200)
+    : stamped;
+
+  const { rows } = await query(
+    `UPDATE trades SET payment_details = $1 WHERE id = $2 RETURNING *`,
+    [combined, trade.id]
+  );
+  await query(
+    `INSERT INTO messages (trade_id, sender_id, body) VALUES ($1, $2, $3)`,
+    [trade.id, req.user.id, `🌍 ${roleLabel} shared International Payment Details:\n${details.trim()}`]
+  );
+  const recipientId = isSeller ? trade.buyer_id : trade.seller_id;
+  notifyUserById(
+    recipientId,
+    `🌍 <b>${roleLabel} Shared Payment Details (Order #${trade.id})</b>\n` +
+    `<code>${escapeHtml(details.trim())}</code>`
+  );
+  res.json({ trade: rows[0] });
 }));
 
 api.post('/trades/:id/upi', wrap(async (req, res) => {
