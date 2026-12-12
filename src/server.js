@@ -104,6 +104,7 @@ async function runMigrations() {
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS upi_id TEXT;
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS giftcard_brand TEXT;
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS giftcard_country TEXT;
+  ALTER TABLE offers ADD COLUMN IF NOT EXISTS offer_side TEXT NOT NULL DEFAULT 'sell' CHECK (offer_side IN ('sell', 'buy'));
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS payment_details TEXT;
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS sender_country TEXT;
   ALTER TABLE offers ADD COLUMN IF NOT EXISTS receiver_country TEXT;
@@ -328,20 +329,22 @@ api.post('/wallet/deposit', wrap(async (req, res) => {
 
 // ---------- offers ----------
 api.get('/offers', wrap(async (req, res) => {
-  const { chain, payment_type, currency } = req.query;
+  const { chain, payment_type, currency, side } = req.query;
   const cleanCurr = typeof currency === 'string' && currency.trim().length > 0 ? currency.trim().toUpperCase() : null;
+  const cleanSide = ['sell', 'buy'].includes(side) ? side : null;
   const { rows } = await query(
-    `SELECT o.id, o.seller_id, o.chain, o.token, o.amount, o.payment_type, o.payment_method, o.price,
-            o.price_currency, o.terms, o.upi_id, o.giftcard_brand, o.giftcard_country,
-            o.payment_details, o.sender_country, o.receiver_country,
+    `SELECT o.id, o.seller_id, COALESCE(o.offer_side, 'sell') AS offer_side, o.chain, o.token, o.amount,
+            o.payment_type, o.payment_method, o.price, o.price_currency, o.terms, o.upi_id,
+            o.giftcard_brand, o.giftcard_country, o.payment_details, o.sender_country, o.receiver_country,
             (o.payment_qr IS NOT NULL) AS has_qr, o.created_at, u.username AS seller_username
        FROM offers o JOIN users u ON u.id = o.seller_id
       WHERE o.status = 'open'
         AND ($1::text IS NULL OR o.chain = $1)
         AND ($2::text IS NULL OR o.payment_type = $2)
         AND ($3::text IS NULL OR o.price_currency = $3)
+        AND ($4::text IS NULL OR COALESCE(o.offer_side, 'sell') = $4)
       ORDER BY o.created_at DESC LIMIT 50`,
-    [CHAINS.includes(chain) ? chain : null, PAYMENT_TYPES.includes(payment_type) ? payment_type : null, cleanCurr]
+    [CHAINS.includes(chain) ? chain : null, PAYMENT_TYPES.includes(payment_type) ? payment_type : null, cleanCurr, cleanSide]
   );
   res.json({ offers: rows });
 }));
@@ -363,6 +366,7 @@ api.post('/offers', wrap(async (req, res) => {
       return res.status(400).json({ error: 'giftcard_brand_and_country_required' });
     }
   }
+  const offerSide = b.offer_side === 'buy' ? 'buy' : 'sell';
   const upiId = isText(b.upi_id, 120) ? b.upi_id.trim() : null;
   const paymentDetails = isText(b.payment_details, 600) ? b.payment_details.trim() : null;
   const senderCountry = isText(b.sender_country, 60) ? b.sender_country.trim() : null;
@@ -371,9 +375,9 @@ api.post('/offers', wrap(async (req, res) => {
   const gcCountry = b.payment_type === 'giftcard' && isText(b.giftcard_country, 30) ? b.giftcard_country.trim().toUpperCase() : null;
   try {
     const { rows } = await query(
-      `INSERT INTO offers (seller_id, chain, token, amount, payment_type, payment_method, price, price_currency, terms, payment_qr, upi_id, giftcard_brand, giftcard_country, payment_details, sender_country, receiver_country)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`,
-      [req.user.id, b.chain, token, b.amount, b.payment_type, b.payment_method.trim(),
+      `INSERT INTO offers (seller_id, offer_side, chain, token, amount, payment_type, payment_method, price, price_currency, terms, payment_qr, upi_id, giftcard_brand, giftcard_country, payment_details, sender_country, receiver_country)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING *`,
+      [req.user.id, offerSide, b.chain, token, b.amount, b.payment_type, b.payment_method.trim(),
        b.price, b.price_currency.toUpperCase(), b.terms?.trim() ?? null, b.payment_qr ?? null, upiId, gcBrand, gcCountry, paymentDetails, senderCountry, receiverCountry]
     );
     return res.status(201).json({ offer: rows[0] });
@@ -381,9 +385,9 @@ api.post('/offers', wrap(async (req, res) => {
     if (dbErr.code === '42703') {
       await runMigrations();
       const { rows } = await query(
-        `INSERT INTO offers (seller_id, chain, token, amount, payment_type, payment_method, price, price_currency, terms, payment_qr, upi_id, giftcard_brand, giftcard_country, payment_details, sender_country, receiver_country)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`,
-        [req.user.id, b.chain, token, b.amount, b.payment_type, b.payment_method.trim(),
+        `INSERT INTO offers (seller_id, offer_side, chain, token, amount, payment_type, payment_method, price, price_currency, terms, payment_qr, upi_id, giftcard_brand, giftcard_country, payment_details, sender_country, receiver_country)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING *`,
+        [req.user.id, offerSide, b.chain, token, b.amount, b.payment_type, b.payment_method.trim(),
          b.price, b.price_currency.toUpperCase(), b.terms?.trim() ?? null, b.payment_qr ?? null, upiId, gcBrand, gcCountry, paymentDetails, senderCountry, receiverCountry]
       );
       return res.status(201).json({ offer: rows[0] });
@@ -401,12 +405,16 @@ api.post('/offers/:id/accept', wrap(async (req, res) => {
     if (!offer || offer.status !== 'open') { await client.query('ROLLBACK'); return res.status(409).json({ error: 'offer_unavailable' }); }
     if (offer.seller_id === req.user.id) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'own_offer' }); }
 
+    const isBuyAd = offer.offer_side === 'buy';
+    const tradeSellerId = isBuyAd ? req.user.id : offer.seller_id;
+    const tradeBuyerId = isBuyAd ? offer.seller_id : req.user.id;
+
     let feePercent = await getPlatformFeePercent(client);
-    const { rows: buyerPassRows } = await client.query(
+    const { rows: passRows } = await client.query(
       `SELECT zero_fee_passes FROM users WHERE id = $1 FOR UPDATE`,
       [req.user.id]
     );
-    if ((buyerPassRows[0]?.zero_fee_passes || 0) > 0) {
+    if ((passRows[0]?.zero_fee_passes || 0) > 0) {
       await client.query(`UPDATE users SET zero_fee_passes = zero_fee_passes - 1 WHERE id = $1`, [req.user.id]);
       feePercent = 0;
     }
@@ -414,18 +422,22 @@ api.post('/offers/:id/accept', wrap(async (req, res) => {
     const feeAmount = Number(((grossAmt * feePercent) / 100).toFixed(8));
     const netAmount = Number((grossAmt - feeAmount).toFixed(8));
 
+    const initialDetails = offer.payment_details
+      ? `[${isBuyAd ? 'Buyer Ad' : 'Seller Ad'}]: ${offer.payment_details}`
+      : null;
+
     await client.query(`UPDATE offers SET status = 'in_trade' WHERE id = $1`, [offer.id]);
     const t = await client.query(
       `INSERT INTO trades (offer_id, seller_id, buyer_id, chain, token, amount, fee_percent, fee_amount, net_amount, payment_qr, upi_id, giftcard_brand, giftcard_country, payment_details, sender_country, receiver_country)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`,
-      [offer.id, offer.seller_id, req.user.id, offer.chain, offer.token, offer.amount, feePercent, feeAmount, netAmount, offer.payment_qr ?? null, offer.upi_id ?? null, offer.giftcard_brand ?? null, offer.giftcard_country ?? null, offer.payment_details ?? null, offer.sender_country ?? null, offer.receiver_country ?? null]
+      [offer.id, tradeSellerId, tradeBuyerId, offer.chain, offer.token, offer.amount, feePercent, feeAmount, netAmount, offer.payment_qr ?? null, offer.upi_id ?? null, offer.giftcard_brand ?? null, offer.giftcard_country ?? null, initialDetails, offer.sender_country ?? null, offer.receiver_country ?? null]
     );
     await client.query('COMMIT');
-    const buyerName = escapeHtml(req.user.username ? `@${req.user.username}` : (req.user.first_name || `UID #${req.user.id}`));
+    const matcherName = escapeHtml(req.user.username ? `@${req.user.username}` : (req.user.first_name || `UID #${req.user.id}`));
     notifyUserById(
       offer.seller_id,
       `🤝 <b>New P2P Order #${t.rows[0].id}!</b>\n` +
-      `Buyer ${buyerName} matched your offer for <b>${Number(offer.amount)} ${escapeHtml(offer.token)}</b> (${escapeHtml(offer.chain.toUpperCase())}).\n` +
+      `${matcherName} matched your ${isBuyAd ? 'Buy' : 'Sell'} Ad for <b>${Number(offer.amount)} ${escapeHtml(offer.token)}</b> (${escapeHtml(offer.chain.toUpperCase())}).\n` +
       `Open the Trade Room to share/verify payment details.`
     );
     res.status(201).json({ trade: t.rows[0] });
